@@ -85,17 +85,36 @@ export async function getDashboardSummary() {
 }
 
 export async function getProducts(params = {}) {
-  return executeWithFallback(
+  const result = await executeWithFallback(
     () => apiClient.get('/api/products', { params }),
     FALLBACK_PRODUCTS
   );
+  if (result.isDemo || !Array.isArray(result.data)) return result;
+  return {
+    ...result,
+    data: result.data.map((product) => ({
+      ...product,
+      id: product.product_id,
+      sku: product.product_id,
+      name: product.product_name,
+    })),
+  };
 }
 
 export async function getInventory(params = {}) {
-  return executeWithFallback(
+  const result = await executeWithFallback(
     () => apiClient.get('/api/inventory', { params }),
     FALLBACK_INVENTORY
   );
+  if (result.isDemo || !Array.isArray(result.data)) return result;
+  return {
+    ...result,
+    data: result.data.map((item) => ({
+      ...item,
+      available_stock: item.current_stock ?? 0,
+      reorder_point: item.reorder_point ?? 0,
+    })),
+  };
 }
 
 export async function getCustomers(params = {}) {
@@ -117,6 +136,39 @@ export async function getCampaigns(params = {}) {
     () => apiClient.get('/api/campaigns', { params }),
     FALLBACK_CAMPAIGNS
   );
+}
+
+export async function getProductRecommendations(customerId, params = {}) {
+  const response = await apiClient.get('/api/recommendations/products', {
+    params: { customer_id: customerId, ...params },
+  });
+  return response.data;
+}
+
+export async function getSalesModelMetrics() {
+  const response = await apiClient.get('/api/recommendations/model');
+  return response.data;
+}
+
+export async function getPurchaseProbability(params) {
+  const response = await apiClient.get('/api/recommendations/purchase-probability', {
+    params,
+  });
+  return response.data;
+}
+
+export async function approveRecommendation(recommendationId) {
+  const response = await apiClient.post(
+    `/api/recommendations/${recommendationId}/approve`
+  );
+  return response.data;
+}
+
+export async function rejectRecommendation(recommendationId) {
+  const response = await apiClient.post(
+    `/api/recommendations/${recommendationId}/reject`
+  );
+  return response.data;
 }
 
 export async function approveCampaign(campaignId) {

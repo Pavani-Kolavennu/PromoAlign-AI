@@ -1,4 +1,5 @@
 import logging
+from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func, select
@@ -14,7 +15,22 @@ router = APIRouter(prefix="/api/campaigns", tags=["campaigns"])
 
 
 def _campaign_response(promotion: Promotion) -> CampaignResponse:
+    if promotion.status == "REJECTED":
+        status = "Rejected"
+    elif promotion.status == "APPROVED":
+        status = "Active" if (
+            promotion.start_date
+            and promotion.end_date
+            and promotion.start_date <= date.today() <= promotion.end_date
+        ) else "Approved"
+    elif promotion.status in {"EXPIRED", "COMPLETED"}:
+        status = "Completed"
+    elif promotion.status == "ACTIVE":
+        status = "Active"
+    else:
+        status = "Pending"
     return CampaignResponse(
+        id=promotion.promotion_id,
         promotion_id=promotion.promotion_id,
         product_id=promotion.product_id,
         product_name=promotion.product.product_name,
@@ -23,7 +39,14 @@ def _campaign_response(promotion: Promotion) -> CampaignResponse:
         start_date=promotion.start_date,
         end_date=promotion.end_date,
         promotion_type=promotion.promotion_type,
-        status=promotion.status,
+        campaign_name=(
+            f"{promotion.product.product_name} - "
+            f"{promotion.promotion_type or 'Promotion'}"
+        ),
+        target_segment=promotion.target_segment,
+        expected_revenue=promotion.expected_revenue,
+        expected_profit=promotion.expected_profit,
+        status=status,
     )
 
 
