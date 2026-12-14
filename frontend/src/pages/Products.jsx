@@ -142,7 +142,8 @@ export default function Products() {
     const lowStock = products.filter((p) => p.stock_status === 'Low Stock').length;
     const outOfStock = products.filter((p) => p.stock_status === 'Out of Stock').length;
     const inStock = products.filter((p) => p.stock_status === 'In Stock').length;
-    return { total, lowStock, outOfStock, inStock };
+    const excessStock = products.filter((p) => p.stock_status === 'Excess Stock').length;
+    return { total, lowStock, outOfStock, inStock, excessStock };
   }, [products]);
 
   const handleAddDemoProduct = (e) => {
@@ -312,7 +313,7 @@ export default function Products() {
         onRetry={loadProductsAndInventory}
       />
 
-      <section className="kpi-grid-4" aria-label="Inventory Summary">
+      <section className="kpi-grid-5" aria-label="Inventory Summary">
         <MetricCard
           label="Total Products"
           value={formatNumber(summaryCounts.total)}
@@ -321,11 +322,18 @@ export default function Products() {
           tone="indigo"
         />
         <MetricCard
-          label="In Stock SKUs"
+          label="Healthy Stock"
           value={formatNumber(summaryCounts.inStock)}
           description="Healthy warehouse coverage"
           icon={Package}
           tone="green"
+        />
+        <MetricCard
+          label="Excess Stock"
+          value={formatNumber(summaryCounts.excessStock)}
+          description="Potential clearance candidates"
+          icon={Package}
+          tone="blue"
         />
         <MetricCard
           label="Low Stock Alerts"
@@ -380,6 +388,7 @@ export default function Products() {
               <option value="All">All Stock Statuses</option>
               <option value="In Stock">In Stock</option>
               <option value="Low Stock">Low Stock</option>
+              <option value="Excess Stock">Excess Stock</option>
               <option value="Out of Stock">Out of Stock</option>
             </select>
           </div>

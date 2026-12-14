@@ -1,195 +1,230 @@
-import importlib
 import logging
-from collections import Counter
-from datetime import timedelta
-from typing import Any
+from datetime import date, timedelta
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session, joinedload
 
 from ..database import get_db
-from ..models import Customer, DailySales, Inventory, Product
-from ..schemas import RecommendationResponse
+from ..models import Inventory, Product, Promotion
+from ..schemas import (
+    ProductRecommendationResponse,
+    PurchaseProbabilityResponse,
+    RecommendationResponse,
+    SalesModelMetricsResponse,
+)
+from ..services.ai_service import (
+    get_datasets,
+    get_inventory_analytics,
+    get_product_recommendations,
+    get_promotion_recommendations,
+    get_purchase_probability,
+    get_sales_model,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/recommendations", tags=["recommendations"])
 
-
-def _ai_recommendations(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
-    try:
-        module = importlib.import_module("ai_engine.recommendation")
-    except ImportError:
-        logger.info("AI recommendation module is unavailable; using backend fallback")
-        return None
-    generator = getattr(module, "generate_recommendations", None)
-    if not callable(generator):
-        logger.info("AI recommendation module has no generate_recommendations interface")
-        return None
-    try:
-        result = generator(
-            products=payload["products"],
-            inventory=payload["inventory"],
-            sales=payload["sales"],
-        )
-        if isinstance(result, list) and all(isinstance(item, dict) for item in result):
-            return result
-        logger.warning("AI recommendation module returned an invalid result; using fallback")
-    except Exception:
-        logger.exception("AI recommendation module failed; using backend fallback")
-    return None
+STATUS_LABELS = {
+    "PENDING": "Pending",
+    "APPROVED": "Approved",
+    "REJECTED": "Rejected",
+}
 
 
-def _fallback_recommendations(
-    products: list[Product],
-    stock: dict[str, tuple[int, int]],
-    demand: dict[str, int],
-    segments: Counter[tuple[str | None, str | None]],
-) -> list[RecommendationResponse]:
-    positive_demands = [amount for amount in demand.values() if amount > 0]
-    median_demand = sorted(positive_demands)[len(positive_demands) // 2] if positive_demands else 0
-    recommendations = []
+def _recommendation_response(
+    item: dict,
+    stock_by_product: dict[str, float],
+    status: str = "Pending",
+) -> RecommendationResponse:
+    return RecommendationResponse(
+        id=item["recommendation_id"],
+        product_id=item["product_id"],
+        product_name=item["product_name"] or item["product_id"],
+        product_category=item.get("product_category"),
+        recommended_segment=item["target_segment"],
+        suggested_discount=item["recommended_discount"],
+        estimated_revenue=item["estimated_revenue"],
+        estimated_profit=item["estimated_profit"],
+        purchase_probability=item["purchase_probability"],
+        predicted_daily_demand=item["predicted_daily_demand"],
+        available_stock=stock_by_product.get(item["product_id"], 0),
+        risk_level=item["risk_level"],
+        recommendation_score=item["recommendation_score"],
+        cross_sell_product_ids=item["cross_sell_product_ids"],
+        assumptions=item["assumptions"],
+        reason=item["reason"],
+        status=status,
+    )
 
-    def product_priority(product: Product) -> tuple[int, float]:
-        margin = 0.0
-        if product.selling_price and product.selling_price > 0 and product.cost_price is not None:
-            margin = max(0.0, product.selling_price - product.cost_price) / product.selling_price
-        return demand.get(product.product_id, 0), margin
 
-    ranked_products = sorted(products, key=product_priority, reverse=True)
-
-    for product in ranked_products:
-        if product.selling_price is None or product.selling_price <= 0 or product.cost_price is None:
-            continue
-        current_stock, reorder_level = stock.get(product.product_id, (0, 0))
-        if current_stock <= 0 or current_stock <= reorder_level:
-            continue
-
-        recent_demand = demand.get(product.product_id, 0)
-        if recent_demand == 0:
-            demand_level = "LOW"
-        elif recent_demand >= median_demand * 2:
-            demand_level = "HIGH"
-        elif recent_demand >= median_demand:
-            demand_level = "MEDIUM"
-        else:
-            demand_level = "LOW"
-
-        margin_percent = max(
-            0.0,
-            (product.selling_price - product.cost_price) / product.selling_price * 100,
-        )
-        discount = min(10.0, margin_percent)
-        discounted_price = max(
-            product.cost_price,
-            product.selling_price * (1 - discount / 100),
-        )
-        estimated_units = min(current_stock, max(1, round(recent_demand / 30 * 7)))
-        estimated_revenue = estimated_units * discounted_price
-        estimated_profit = estimated_units * (discounted_price - product.cost_price)
-        category_segments = Counter(
-            {
-                segment: count
-                for (category, segment), count in segments.items()
-                if category and product.category and category.lower() == product.category.lower()
-            }
-        )
-        target_segment = category_segments.most_common(1)[0][0] if category_segments else "All Customers"
-        expected_weekly_demand = max(1, round(recent_demand / 30 * 7))
-        if current_stock < expected_weekly_demand:
-            risk = "HIGH"
-        elif current_stock < expected_weekly_demand * 2:
-            risk = "MEDIUM"
-        else:
-            risk = "LOW"
-
-        recommendations.append(
-            RecommendationResponse(
-                product_id=product.product_id,
-                product_name=product.product_name,
-                category=product.category,
-                current_stock=current_stock,
-                demand_level=demand_level,
-                recommended_discount=round(discount, 2),
-                target_customer_segment=target_segment,
-                estimated_revenue=round(estimated_revenue, 2),
-                estimated_profit=round(estimated_profit, 2),
-                recommendation_reason=(
-                    f"{demand_level.lower().capitalize()} demand with {current_stock} units in stock; "
-                    "the discount preserves the product's cost floor."
-                ),
-                risk_level=risk,
-            )
-        )
-    return recommendations
+def _recommendation_items() -> tuple[list[dict], dict[str, float]]:
+    items = get_promotion_recommendations()
+    inventory = get_inventory_analytics()
+    products = get_datasets()["products"]
+    categories = (
+        products.drop_duplicates("product_id").set_index("product_id")["category"].to_dict()
+        if {"product_id", "category"}.issubset(products.columns)
+        else {}
+    )
+    for item in items:
+        item["product_category"] = categories.get(item["product_id"])
+    stock_by_product = {
+        item["product_id"]: float(item["current_stock"] or 0) for item in inventory
+    }
+    return items, stock_by_product
 
 
 @router.get("", response_model=list[RecommendationResponse])
 def list_recommendations(db: Session = Depends(get_db)) -> list[RecommendationResponse]:
-    products = db.scalars(select(Product)).all()
-    inventory_rows = db.execute(
-        select(
-            Inventory.product_id,
-            func.coalesce(func.sum(Inventory.stock_quantity), 0),
-            func.coalesce(func.sum(Inventory.reorder_level), 0),
-        ).group_by(Inventory.product_id)
-    ).all()
-    stock = {product_id: (int(quantity), int(reorder)) for product_id, quantity, reorder in inventory_rows}
+    items, stock_by_product = _recommendation_items()
+    promotion_ids = [f"AI-{item['recommendation_id']}" for item in items]
+    saved = db.scalars(
+        select(Promotion).where(Promotion.promotion_id.in_(promotion_ids))
+    ).all() if promotion_ids else []
+    saved_statuses = {item.promotion_id: STATUS_LABELS.get(item.status, item.status) for item in saved}
+    return [
+        _recommendation_response(
+            item,
+            stock_by_product,
+            saved_statuses.get(f"AI-{item['recommendation_id']}", "Pending"),
+        )
+        for item in items
+    ]
 
-    latest_sales_date = db.scalar(select(func.max(DailySales.sales_date)))
-    demand: dict[str, int] = {}
-    if latest_sales_date:
-        recent_sales = db.execute(
-            select(DailySales.product_id, func.sum(DailySales.units_sold))
-            .where(DailySales.sales_date >= latest_sales_date - timedelta(days=29))
-            .group_by(DailySales.product_id)
-        ).all()
-        demand = {product_id: int(units or 0) for product_id, units in recent_sales}
-    segment_rows = db.execute(
-        select(Customer.preferred_category, Customer.customer_segment)
-    ).all()
-    segments = Counter(segment_rows)
 
-    ai_payload = {
-        "products": [
-            {
-                "product_id": product.product_id,
-                "product_name": product.product_name,
-                "category": product.category,
-                "cost_price": product.cost_price,
-                "selling_price": product.selling_price,
-            }
-            for product in products
-        ],
-        "inventory": [
-            {"product_id": product_id, "stock_quantity": quantity, "reorder_level": reorder}
-            for product_id, (quantity, reorder) in stock.items()
-        ],
-        "sales": [{"product_id": product_id, "units_sold": units} for product_id, units in demand.items()],
-    }
-    ai_results = _ai_recommendations(ai_payload)
-    if ai_results is not None:
-        try:
-            parsed_results = [RecommendationResponse.parse_obj(item) for item in ai_results]
-            products_by_id = {product.product_id: product for product in products}
-            for recommendation in parsed_results:
-                product = products_by_id.get(recommendation.product_id)
-                current_stock, reorder_level = stock.get(recommendation.product_id, (0, 0))
-                if (
-                    product is None
-                    or current_stock <= 0
-                    or current_stock <= reorder_level
-                    or product.cost_price is None
-                    or product.selling_price is None
-                    or recommendation.recommended_discount < 0
-                    or recommendation.recommended_discount > 100
-                    or product.selling_price
-                    * (1 - recommendation.recommended_discount / 100)
-                    < product.cost_price - 1e-8
-                ):
-                    raise ValueError("AI recommendation violates stock or cost-floor requirements")
-            return parsed_results
-        except (TypeError, ValueError):
-            logger.exception("AI recommendations did not match the API response contract; using fallback")
+@router.get("/model", response_model=SalesModelMetricsResponse)
+def sales_model_metrics() -> SalesModelMetricsResponse:
+    model = get_sales_model()
+    return SalesModelMetricsResponse(
+        trained=model.trained,
+        training_rows=model.training_rows,
+        train_rows=model.train_rows,
+        test_rows=model.test_rows,
+        split_strategy=model.split_strategy,
+        holdout_start_date=model.holdout_start_date,
+        train_class_counts=model.train_class_counts,
+        test_class_counts=model.test_class_counts,
+        metrics=model.metrics,
+        fallback_reason=model.fallback_reason,
+    )
 
-    return _fallback_recommendations(products, stock, demand, segments)
+
+@router.get("/products", response_model=list[ProductRecommendationResponse])
+def product_recommendations(
+    customer_id: str = Query(..., min_length=1),
+    top_n: int = Query(default=5, ge=1, le=20),
+) -> list[ProductRecommendationResponse]:
+    customers = get_datasets()["customers"]
+    if "customer_id" not in customers or not customers["customer_id"].astype(str).eq(customer_id).any():
+        raise HTTPException(status_code=404, detail=f"Customer '{customer_id}' was not found")
+    return [
+        ProductRecommendationResponse(**item)
+        for item in get_product_recommendations(customer_id, top_n)
+    ]
+
+
+@router.get("/purchase-probability", response_model=PurchaseProbabilityResponse)
+def purchase_probability(
+    customer_id: str = Query(..., min_length=1),
+    product_id: str = Query(..., min_length=1),
+    discount_percent: float = Query(default=0, ge=0, le=100),
+) -> PurchaseProbabilityResponse:
+    data = get_datasets()
+    customer_ids = data["customers"].get("customer_id")
+    product_ids = data["products"].get("product_id")
+    if customer_ids is None or not customer_ids.astype(str).eq(customer_id).any():
+        raise HTTPException(status_code=404, detail=f"Customer '{customer_id}' was not found")
+    if product_ids is None or not product_ids.astype(str).eq(product_id).any():
+        raise HTTPException(status_code=404, detail=f"Product '{product_id}' was not found")
+    probability = get_purchase_probability(customer_id, product_id, discount_percent)
+    return PurchaseProbabilityResponse(
+        customer_id=customer_id,
+        product_id=product_id,
+        discount_percent=discount_percent,
+        purchase_probability=probability,
+    )
+
+
+def _set_recommendation_status(
+    recommendation_id: str,
+    status: str,
+    db: Session,
+) -> RecommendationResponse:
+    items, stock_by_product = _recommendation_items()
+    item = next(
+        (candidate for candidate in items if candidate["recommendation_id"] == recommendation_id),
+        None,
+    )
+    if item is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Recommendation '{recommendation_id}' was not found",
+        )
+
+    product = db.get(Product, item["product_id"])
+    if product is None:
+        raise HTTPException(status_code=404, detail="Recommended product was not found in the database")
+    if status == "APPROVED":
+        stock = db.scalar(
+            select(func.coalesce(func.sum(Inventory.stock_quantity), 0)).where(
+                Inventory.product_id == item["product_id"]
+            )
+        ) or 0
+        if stock <= 0:
+            raise HTTPException(status_code=409, detail="Cannot approve a promotion for an out-of-stock product")
+        discount = float(item["recommended_discount"])
+        if not 5 <= discount <= 30:
+            raise HTTPException(status_code=409, detail="Recommendation discount is outside the 5%-30% range")
+        if (
+            product.selling_price is None
+            or product.cost_price is None
+            or product.selling_price * (1 - discount / 100) <= product.cost_price
+        ):
+            raise HTTPException(status_code=409, detail="Recommendation does not preserve positive unit profit")
+
+    promotion_id = f"AI-{recommendation_id}"
+    promotion = db.get(Promotion, promotion_id)
+    if promotion is None:
+        promotion = Promotion(promotion_id=promotion_id, product_id=item["product_id"])
+        db.add(promotion)
+    promotion.product_id = item["product_id"]
+    promotion.discount_percentage = float(item["recommended_discount"])
+    promotion.start_date = date.today() if status == "APPROVED" else None
+    promotion.end_date = date.today() + timedelta(days=30) if status == "APPROVED" else None
+    promotion.promotion_type = "Personalized AI Promotion"
+    promotion.target_segment = item["target_segment"]
+    promotion.expected_revenue = float(item["estimated_revenue"])
+    promotion.expected_profit = float(item["estimated_profit"])
+    promotion.status = status
+
+    try:
+        db.commit()
+        db.refresh(promotion)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Could not save recommendation status for %s", recommendation_id)
+        raise HTTPException(status_code=503, detail="Could not save recommendation status") from exc
+
+    return _recommendation_response(
+        item,
+        stock_by_product,
+        STATUS_LABELS[status],
+    )
+
+
+@router.post("/{recommendation_id}/approve", response_model=RecommendationResponse)
+def approve_recommendation(
+    recommendation_id: str,
+    db: Session = Depends(get_db),
+) -> RecommendationResponse:
+    return _set_recommendation_status(recommendation_id, "APPROVED", db)
+
+
+@router.post("/{recommendation_id}/reject", response_model=RecommendationResponse)
+def reject_recommendation(
+    recommendation_id: str,
+    db: Session = Depends(get_db),
+) -> RecommendationResponse:
+    return _set_recommendation_status(recommendation_id, "REJECTED", db)

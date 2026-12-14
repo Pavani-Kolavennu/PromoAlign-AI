@@ -10,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from .database import SessionLocal, check_database_connection, engine, initialize_database
 from .routes import campaigns, customers, dashboard, inventory, products, recommendations
 from .schemas import HealthResponse
+from .services.ai_service import get_promotion_recommendations, get_sales_model
 from .services.csv_loader import import_csv_data
 
 APPLICATION_NAME = "PromoAlign AI"
@@ -20,12 +21,24 @@ logging.basicConfig(level=logging.INFO)
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     if engine is None:
-        logger.error("Startup continuing without PostgreSQL; configure DATABASE_URL to enable data routes")
+        logger.error("Startup continuing without a database; configure DATABASE_URL to enable data routes")
     else:
         try:
             initialize_database()
             with SessionLocal() as db:
                 import_csv_data(db)
+            model = get_sales_model()
+            logger.info(
+                "Sales model initialized: trained=%s, training_rows=%d, train_rows=%d, test_rows=%d",
+                model.trained,
+                model.training_rows,
+                model.train_rows,
+                model.test_rows,
+            )
+            if not model.trained:
+                logger.warning("Sales model is using its transparent fallback: %s", model.fallback_reason)
+            recommendations = get_promotion_recommendations()
+            logger.info("Prepared %d AI promotion recommendations", len(recommendations))
         except SQLAlchemyError:
             logger.exception("Database startup or CSV import failed; the API will remain available")
         except RuntimeError:

@@ -290,6 +290,7 @@ def _import_promotions(db: Session, frame: pd.DataFrame | None) -> None:
                 "start_date": start_date,
                 "end_date": end_date,
                 "promotion_type": _text(row.get("promotion_type")),
+                "target_segment": _text(row.get("target_segment")),
                 "status": status,
             }
         )

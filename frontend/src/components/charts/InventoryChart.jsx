@@ -3,6 +3,7 @@ import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from 'recharts';
 
 const STATUS_COLORS = {
   'In Stock': '#059669',
+  'Excess Stock': '#4f46e5',
   'Low Stock': '#d97706',
   'Out of Stock': '#dc2626',
 };

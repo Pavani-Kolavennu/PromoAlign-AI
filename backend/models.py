@@ -70,6 +70,9 @@ class Promotion(Base):
     start_date = Column(Date, nullable=True)
     end_date = Column(Date, nullable=True)
     promotion_type = Column(String(128), nullable=True)
+    target_segment = Column(String(128), nullable=True)
+    expected_revenue = Column(Float, nullable=True)
+    expected_profit = Column(Float, nullable=True)
     status = Column(String(32), nullable=False, default="PENDING")
 
     product = relationship("Product", back_populates="promotions")

@@ -10,9 +10,9 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
-  approveCampaign,
+  approveRecommendation,
   getRecommendations,
-  rejectCampaign,
+  rejectRecommendation,
 } from '../services/api';
 import PageHeader from '../components/common/PageHeader';
 import DemoBanner from '../components/common/DemoBanner';
@@ -116,14 +116,13 @@ export default function Recommendations() {
     const { action, item } = confirmState;
     if (!item || !action) return;
 
-    const targetId = item.campaign_id ?? item.id;
     setIsSubmitting(true);
 
     try {
       if (action === 'approve') {
-        await approveCampaign(targetId);
+        await approveRecommendation(item.id);
       } else {
-        await rejectCampaign(targetId);
+        await rejectRecommendation(item.id);
       }
 
       const nextStatus = action === 'approve' ? 'Approved' : 'Rejected';
